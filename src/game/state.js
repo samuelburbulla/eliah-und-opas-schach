@@ -1,3 +1,5 @@
+import { Chess } from 'chess.js';
+
 export const PIECE_TYPES = ['p', 'r', 'n', 'b', 'q', 'k'];
 
 export const PIECE_INFO = {
@@ -10,9 +12,23 @@ export const PIECE_INFO = {
 };
 
 export const ROLE_LABELS = {
-  elias: 'Elias',
+  eliah: 'Eliah',
   opa: 'Opa'
 };
+
+export function normalizeRole(raw) {
+  if (raw === 'opa') return 'opa';
+  if (raw === 'eliah' || raw === 'elias') return 'eliah';
+  return null;
+}
+
+export function roleForColor(color) {
+  return color === 'w' ? 'eliah' : 'opa';
+}
+
+export function colorForRole(role) {
+  return role === 'opa' ? 'b' : 'w';
+}
 
 export function getFullPieceName(color, type) {
   const info = PIECE_INFO[type] || PIECE_INFO.p;
@@ -31,6 +47,14 @@ export function squareName(col, row) {
   if (col < 0 || col > 7 || row < 0 || row > 7) return '';
   const files = 'abcdefgh';
   return `${files[col]}${row + 1}`;
+}
+
+export function squareToCoords(sq) {
+  if (typeof sq !== 'string' || sq.length !== 2) return null;
+  const col = sq.charCodeAt(0) - 97;
+  const row = parseInt(sq[1], 10) - 1;
+  if (col < 0 || col > 7 || row < 0 || row > 7) return null;
+  return { col, row };
 }
 
 export function createInitialPieces() {
@@ -80,14 +104,10 @@ export function createInitialPieces() {
   return pieces;
 }
 
-export function clonePieces(pieces) {
-  return pieces.map((p) => ({ ...p }));
-}
-
-export function findFreeTraySlot(pieces, color, excludeId = null) {
+function findFreeTraySlot(pieces, color) {
   const used = new Set();
   for (const p of pieces) {
-    if (p.id !== excludeId && p.color === color && p.zone === 'tray' && p.traySlot >= 0) {
+    if (p.color === color && p.zone === 'tray' && p.traySlot >= 0) {
       used.add(p.traySlot);
     }
   }
@@ -97,112 +117,161 @@ export function findFreeTraySlot(pieces, color, excludeId = null) {
   return 0;
 }
 
-export function applyMoveToBoard(pieces, pieceId, targetCol, targetRow) {
-  const next = clonePieces(pieces);
-  const moving = next.find((p) => p.id === pieceId);
-  if (!moving) return null;
+export function parseUci(uci) {
+  if (typeof uci !== 'string' || uci.length < 4 || uci.length > 5) return null;
+  const from = uci.slice(0, 2);
+  const to = uci.slice(2, 4);
+  const promotion = uci.length === 5 ? uci[4] : undefined;
+  if (!squareToCoords(from) || !squareToCoords(to)) return null;
+  if (promotion && !['q', 'r', 'b', 'n'].includes(promotion)) return null;
+  return { from, to, promotion };
+}
 
-  if (moving.zone === 'board' && moving.col === targetCol && moving.row === targetRow) {
-    return null;
+export function replayHistory(history = []) {
+  const chess = new Chess();
+  const pieces = createInitialPieces();
+
+  if (!Array.isArray(history)) {
+    return { valid: false };
   }
 
-  const from = moving.zone === 'board'
-    ? { zone: 'board', col: moving.col, row: moving.row }
-    : { zone: 'tray', traySlot: moving.traySlot };
+  let lastVerbose = null;
 
-  const occupant = next.find(
-    (p) => p.id !== pieceId && p.zone === 'board' && p.col === targetCol && p.row === targetRow
-  );
+  for (const uci of history) {
+    const parsed = parseUci(uci);
+    if (!parsed) return { valid: false };
 
-  let capturedPiece = null;
-  if (occupant) {
-    capturedPiece = { id: occupant.id, color: occupant.color, type: occupant.type };
-    occupant.zone = 'tray';
-    occupant.col = -1;
-    occupant.row = -1;
-    occupant.traySlot = findFreeTraySlot(next, occupant.color, occupant.id);
+    let move;
+    try {
+      move = chess.move(parsed);
+    } catch {
+      return { valid: false };
+    }
+    if (!move) return { valid: false };
+    lastVerbose = move;
+
+    const fromC = squareToCoords(move.from);
+    const toC = squareToCoords(move.to);
+
+    const moving = pieces.find(
+      (p) => p.zone === 'board' && p.col === fromC.col && p.row === fromC.row
+    );
+    if (!moving) return { valid: false };
+
+    // Handle capture (standard or en passant)
+    if (move.flags.includes('e')) {
+      const capRow = fromC.row;
+      const capCol = toC.col;
+      const captured = pieces.find(
+        (p) => p.zone === 'board' && p.col === capCol && p.row === capRow
+      );
+      if (captured) {
+        captured.zone = 'tray';
+        captured.col = -1;
+        captured.row = -1;
+        captured.traySlot = findFreeTraySlot(pieces, captured.color);
+      }
+    } else if (move.captured) {
+      const captured = pieces.find(
+        (p) => p.zone === 'board' && p.col === toC.col && p.row === toC.row && p.id !== moving.id
+      );
+      if (captured) {
+        captured.zone = 'tray';
+        captured.col = -1;
+        captured.row = -1;
+        captured.traySlot = findFreeTraySlot(pieces, captured.color);
+      }
+    }
+
+    // Move main piece
+    moving.col = toC.col;
+    moving.row = toC.row;
+
+    // Handle pawn promotion
+    if (move.promotion) {
+      moving.type = move.promotion;
+    }
+
+    // Handle castling rook movement
+    if (move.flags.includes('k')) {
+      const rookRow = move.color === 'w' ? 0 : 7;
+      const rook = pieces.find((p) => p.zone === 'board' && p.col === 7 && p.row === rookRow);
+      if (rook) {
+        rook.col = 5;
+        rook.row = rookRow;
+      }
+    } else if (move.flags.includes('q')) {
+      const rookRow = move.color === 'w' ? 0 : 7;
+      const rook = pieces.find((p) => p.zone === 'board' && p.col === 0 && p.row === rookRow);
+      if (rook) {
+        rook.col = 3;
+        rook.row = rookRow;
+      }
+    }
   }
 
-  moving.zone = 'board';
-  moving.col = targetCol;
-  moving.row = targetRow;
-  moving.traySlot = -1;
+  const turn = chess.turn();
+  const inCheck = chess.inCheck();
+  const isCheckmate = chess.isCheckmate();
+  const isStalemate = chess.isStalemate();
+  const isDraw = chess.isDraw();
+  const isGameOver = chess.isGameOver();
+
+  let checkedKingSquare = null;
+  if (inCheck) {
+    const king = pieces.find((p) => p.zone === 'board' && p.color === turn && p.type === 'k');
+    if (king) {
+      checkedKingSquare = { col: king.col, row: king.row };
+    }
+  }
 
   return {
-    pieces: next,
-    movingPiece: { ...moving },
-    capturedPiece,
-    from,
-    to: { zone: 'board', col: targetCol, row: targetRow }
+    valid: true,
+    chess,
+    pieces,
+    turn,
+    inCheck,
+    isCheckmate,
+    isStalemate,
+    isDraw,
+    isGameOver,
+    checkedKingSquare,
+    lastVerbose
   };
 }
 
-export function applyMoveToTray(pieces, pieceId, preferredSlot = -1) {
-  const next = clonePieces(pieces);
-  const moving = next.find((p) => p.id === pieceId);
-  if (!moving) return null;
+export function getLegalTargetsForSquare(chess, square) {
+  if (!chess || !square) return [];
+  const verbose = chess.moves({ square, verbose: true });
+  const byTarget = new Map();
 
-  if (moving.zone === 'tray') {
-    return null;
+  for (const mv of verbose) {
+    const coords = squareToCoords(mv.to);
+    if (!coords) continue;
+    const existing = byTarget.get(mv.to);
+    if (!existing) {
+      byTarget.set(mv.to, {
+        square: mv.to,
+        col: coords.col,
+        row: coords.row,
+        isCapture: Boolean(mv.captured || mv.flags.includes('e')),
+        isPromotion: Boolean(mv.promotion),
+        isCastling: mv.flags.includes('k') || mv.flags.includes('q')
+      });
+    } else if (mv.promotion) {
+      existing.isPromotion = true;
+    }
   }
 
-  const from = { zone: 'board', col: moving.col, row: moving.row };
+  return Array.from(byTarget.values());
+}
 
-  let slot = preferredSlot;
-  if (
-    slot < 0 ||
-    slot > 15 ||
-    next.some((p) => p.id !== pieceId && p.color === moving.color && p.zone === 'tray' && p.traySlot === slot)
-  ) {
-    slot = findFreeTraySlot(next, moving.color, pieceId);
+export function formatMoveDescription(lastMove, gameStatus = {}) {
+  if (!lastMove) {
+    return 'Weiß beginnt – Eliah macht den ersten Zug.';
   }
 
-  moving.zone = 'tray';
-  moving.col = -1;
-  moving.row = -1;
-  moving.traySlot = slot;
-
-  return {
-    pieces: next,
-    movingPiece: { ...moving },
-    capturedPiece: null,
-    from,
-    to: { zone: 'tray', traySlot: slot }
-  };
-}
-
-export function applyPromotePiece(pieces, pieceId, newType) {
-  if (!PIECE_TYPES.includes(newType)) return null;
-  const next = clonePieces(pieces);
-  const target = next.find((p) => p.id === pieceId);
-  if (!target || target.type === newType) return null;
-
-  const oldType = target.type;
-  target.type = newType;
-
-  return {
-    pieces: next,
-    piece: { ...target },
-    oldType
-  };
-}
-
-export function isValidPiecesPayload(pieces) {
-  if (!Array.isArray(pieces) || pieces.length !== 32) return false;
-  return pieces.every(
-    (p) =>
-      p &&
-      typeof p.id === 'string' &&
-      (p.color === 'w' || p.color === 'b') &&
-      PIECE_TYPES.includes(p.type) &&
-      (p.zone === 'board' || p.zone === 'tray')
-  );
-}
-
-export function formatMoveDescription(lastMove) {
-  if (!lastMove) return 'Zieht einfach eine Figur – das Brett ist bereit.';
-
-  const actor = ROLE_LABELS[lastMove.by] || 'Jemand';
+  const actor = ROLE_LABELS[normalizeRole(lastMove.by)] || 'Spieler';
 
   if (lastMove.action === 'reset') {
     return `${actor} hat ein neues Spiel aufgebaut.`;
@@ -212,32 +281,34 @@ export function formatMoveDescription(lastMove) {
     return `${actor} hat den letzten Zug rückgängig gemacht.`;
   }
 
-  if (lastMove.action === 'promote') {
-    const newInfo = PIECE_INFO[lastMove.pieceType] || PIECE_INFO.q;
-    const sq = lastMove.to?.zone === 'board' ? ` auf ${squareName(lastMove.to.col, lastMove.to.row)}` : '';
+  let suffix = '';
+  if (gameStatus.isCheckmate) {
+    suffix = ' – Schachmatt!';
+  } else if (gameStatus.inCheck) {
+    suffix = ' – Schach!';
+  } else if (gameStatus.isStalemate) {
+    suffix = ' – Patt!';
+  }
+
+  if (lastMove.flags && lastMove.flags.includes('k')) {
+    return `${actor} rochiert kurz${suffix}`;
+  }
+  if (lastMove.flags && lastMove.flags.includes('q')) {
+    return `${actor} rochiert lang${suffix}`;
+  }
+
+  const pieceAcc = getAccusativePieceName(lastMove.pieceType || 'p');
+
+  if (lastMove.promotion) {
+    const newInfo = PIECE_INFO[lastMove.promotion] || PIECE_INFO.q;
     const article = newInfo.gender === 'f' ? 'eine' : 'einen';
-    return `${actor} verwandelt den Bauer${sq} in ${article} ${newInfo.name}.`;
+    return `${actor} verwandelt auf ${lastMove.to} in ${article} ${newInfo.name}${suffix}`;
   }
-
-  const pieceAcc = getAccusativePieceName(lastMove.pieceType);
-
-  if (lastMove.to?.zone === 'tray') {
-    const fromSq = lastMove.from?.zone === 'board' ? ` (${squareName(lastMove.from.col, lastMove.from.row)})` : '';
-    return `${actor} nimmt ${pieceAcc}${fromSq} vom Brett.`;
-  }
-
-  const toSq = squareName(lastMove.to?.col ?? -1, lastMove.to?.row ?? -1);
-
-  if (lastMove.from?.zone === 'tray') {
-    return `${actor} stellt ${pieceAcc} auf ${toSq} zurück.`;
-  }
-
-  const fromSq = squareName(lastMove.from?.col ?? -1, lastMove.from?.row ?? -1);
 
   if (lastMove.capturedType) {
     const capAcc = getAccusativePieceName(lastMove.capturedType);
-    return `${actor} schlägt ${capAcc} auf ${toSq} (${fromSq} → ${toSq}).`;
+    return `${actor} schlägt ${capAcc} auf ${lastMove.to} (${lastMove.from} → ${lastMove.to})${suffix}`;
   }
 
-  return `${actor} zieht ${pieceAcc}: ${fromSq} → ${toSq}`;
+  return `${actor} zieht ${pieceAcc}: ${lastMove.from} → ${lastMove.to}${suffix}`;
 }

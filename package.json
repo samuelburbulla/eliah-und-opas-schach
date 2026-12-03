@@ -1,5 +1,5 @@
 {
-  "name": "elias-und-opas-schach",
+  "name": "eliah-und-opas-schach",
   "version": "1.0.0",
   "private": true,
   "type": "module",
@@ -9,6 +9,7 @@
     "preview": "vite preview --port 4173 --host"
   },
   "dependencies": {
+    "chess.js": "^1.4.0",
     "mqtt": "^5.10.1",
     "three": "^0.170.0"
   },

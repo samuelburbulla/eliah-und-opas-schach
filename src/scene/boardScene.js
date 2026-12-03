@@ -7,14 +7,14 @@ import {
   createTabletopTexture
 } from './textures.js';
 import { createPieceMesh } from './pieces.js';
+import { squareName } from '../game/state.js';
 
 const SQUARE_SIZE = 1.0;
 const BOARD_TOP_Y = 0.0;
-const LIFT_SELECT_Y = 0.52;
+const LIFT_SELECT_Y = 0.50;
 const LIFT_DRAG_Y = 0.78;
 const TRAY_PIECE_SCALE = 0.80;
 
-// Tray center X coordinates (left = white tray, right = black tray)
 const LEFT_TRAY_X = -5.85;
 const RIGHT_TRAY_X = 5.85;
 const TRAY_SURFACE_Y = -0.14;
@@ -38,8 +38,8 @@ export function boardToWorld(col, row) {
 export function trayToWorld(color, slot) {
   const baseX = color === 'w' ? LEFT_TRAY_X : RIGHT_TRAY_X;
   const safeSlot = Math.max(0, Math.min(15, slot));
-  const subCol = safeSlot % 2; // 0 or 1
-  const subRow = Math.floor(safeSlot / 2); // 0..7
+  const subCol = safeSlot % 2;
+  const subRow = Math.floor(safeSlot / 2);
   const xOffset = (subCol - 0.5) * 0.78;
   const zOffset = (3.5 - subRow) * 0.90;
   return new THREE.Vector3(baseX + xOffset, TRAY_SURFACE_Y, zOffset);
@@ -50,17 +50,17 @@ export class ChessBoardScene {
     this.container = container;
     this.callbacks = callbacks;
 
-    this.pieceGroups = new Map(); // pieceId -> THREE.Group
-    this.pieceStateMap = new Map(); // pieceId -> latest canonical piece data
-    this.animations = new Map(); // pieceId -> { startPos, endPos, startScale, endScale, startTime, duration, arcHeight }
-    this.remoteDrags = new Map(); // pieceId -> { x, z, updatedAt }
+    this.pieceGroups = new Map();
+    this.pieceStateMap = new Map();
+    this.animations = new Map();
+    this.remoteDrags = new Map();
+    this.legalTargets = []; // [{ col, row, square, isCapture, isPromotion }]
 
     // Camera spherical orbit state (smoothly interpolated)
-    // Looking slightly below y=0 gently lifts the board in the viewport so bottom A–H labels sit cleanly above the dock
     this.cameraTarget = new THREE.Vector3(0, -0.18, 0);
-    this.camYaw = 0; // 0 = White at bottom, Math.PI = Black at bottom
+    this.camYaw = 0;
     this.targetYaw = 0;
-    this.camPitch = 0.78; // ~45 deg from vertical -> lush 3D depth with zero overlap
+    this.camPitch = 0.78;
     this.targetPitch = 0.78;
     this.camDist = 15.6;
     this.targetDist = 15.6;
@@ -79,13 +79,10 @@ export class ChessBoardScene {
     this.draggingPieceId = null;
     this.pointerDownPos = { x: 0, y: 0 };
     this.activePointerId = null;
-    this.hoverSquare = null; // { col, row } | { tray: true } | null
 
     // Right-click gentle orbit state
     this.isOrbiting = false;
     this.orbitLastPos = { x: 0, y: 0 };
-
-    // Last drag broadcast throttle
     this.lastDragEmit = 0;
 
     this.clock = new THREE.Clock();
@@ -109,7 +106,7 @@ export class ChessBoardScene {
     this.needsRender = true;
     if (shadowDirty) this.shadowDirty = true;
     if (this.rafId === null && !document.hidden) {
-      this.clock.getDelta(); // reset delta to avoid jump after idle pause
+      this.clock.getDelta();
       this.rafId = requestAnimationFrame(() => this._tick());
     }
   }
@@ -135,29 +132,28 @@ export class ChessBoardScene {
     this.renderer.shadowMap.autoUpdate = false;
     this.renderer.shadowMap.needsUpdate = true;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 0.96;
+    this.renderer.toneMappingExposure = 0.97;
 
     this.container.innerHTML = '';
     this.container.appendChild(this.renderer.domElement);
 
-    // Subtle studio parlor reflections via RoomEnvironment
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     const roomEnv = new RoomEnvironment();
     this.envRT = pmrem.fromScene(roomEnv, 0.04);
     this.scene.environment = this.envRT.texture;
-    this.scene.environmentIntensity = 0.36;
+    this.scene.environmentIntensity = 0.42;
     roomEnv.dispose();
     pmrem.dispose();
   }
 
   _initLighting() {
-    // Warm sunlit sky + cozy wooden table bounce
-    const hemi = new THREE.HemisphereLight('#fffaf0', '#7e5a3c', 0.72);
+    // Warm sunlit sky + cozy wooden bounce
+    const hemi = new THREE.HemisphereLight('#fffaf0', '#856244', 0.78);
     this.scene.add(hemi);
 
-    // Primary warm sunlight key light casting crisp soft shadows (angled to sculpt white & black curves!)
-    const sun = new THREE.DirectionalLight('#fff2db', 1.38);
-    sun.position.set(9.5, 13.5, 5.5);
+    // Primary warm sunlight key light casting crisp soft shadows
+    const sun = new THREE.DirectionalLight('#fff2db', 1.32);
+    sun.position.set(9.5, 13.5, 6.0);
     sun.castShadow = true;
     sun.shadow.mapSize.width = 2048;
     sun.shadow.mapSize.height = 2048;
@@ -172,10 +168,15 @@ export class ChessBoardScene {
     sun.shadow.normalBias = 0.025;
     this.scene.add(sun);
 
-    // Warm rim fill from opposite side so ebony pieces gleam cleanly without washing out ivory curves
-    const rim = new THREE.DirectionalLight('#ffe8c8', 0.50);
-    rim.position.set(-9.5, 7.5, -8.0);
+    // Strong crisp rim light from opposite angle so dark walnut pieces cleanly outline against each other
+    const rim = new THREE.DirectionalLight('#fff0d6', 0.92);
+    rim.position.set(-10.0, 8.2, -9.0);
     this.scene.add(rim);
+
+    // Subtle secondary cross-rim to highlight silhouettes from both sides of the table
+    const sideFill = new THREE.DirectionalLight('#fcebd2', 0.34);
+    sideFill.position.set(-8.5, 6.0, 8.0);
+    this.scene.add(sideFill);
   }
 
   _initMaterials() {
@@ -210,9 +211,9 @@ export class ChessBoardScene {
     });
 
     const whitePieceTex = createWoodTextures({
-      baseHex: '#e6d3b0',
+      baseHex: '#e7d4b2',
       grainHex: '#c8a875',
-      highlightHex: '#f5e7cc',
+      highlightHex: '#f6e9d0',
       seed: 311,
       size: 256,
       ringFreq: 4,
@@ -220,15 +221,16 @@ export class ChessBoardScene {
       grainStrength: 0.30
     });
 
+    // Rich satin rosewood-walnut (distinctly dark vs White, yet luminous enough to separate every silhouette!)
     const blackPieceTex = createWoodTextures({
-      baseHex: '#35251d',
-      grainHex: '#1b110c',
-      highlightHex: '#543c2e',
+      baseHex: '#523628',
+      grainHex: '#2e1b12',
+      highlightHex: '#7d543e',
       seed: 419,
       size: 256,
       ringFreq: 5,
       streakFreq: 28,
-      grainStrength: 0.34
+      grainStrength: 0.36
     });
 
     const trayFeltTex = createFeltTexture('#294b36', 503);
@@ -267,29 +269,35 @@ export class ChessBoardScene {
         roughness: 0.32,
         metalness: 0.68
       }),
+      brassBright: new THREE.MeshStandardMaterial({
+        color: '#e0ba6d',
+        roughness: 0.26,
+        metalness: 0.74
+      }),
       whitePiece: new THREE.MeshStandardMaterial({
         map: whitePieceTex.map,
         bumpMap: whitePieceTex.bumpMap,
         bumpScale: 0.006,
-        roughness: 0.35,
+        roughness: 0.34,
         metalness: 0.02
       }),
-      blackPiece: new THREE.MeshStandardMaterial({
+      // MeshPhysicalMaterial with clearcoat + warm grazing sheen separates overlapping Black pieces cleanly!
+      blackPiece: new THREE.MeshPhysicalMaterial({
         map: blackPieceTex.map,
         bumpMap: blackPieceTex.bumpMap,
-        bumpScale: 0.007,
-        roughness: 0.25,
-        metalness: 0.09
+        bumpScale: 0.008,
+        roughness: 0.28,
+        metalness: 0.06,
+        clearcoat: 0.55,
+        clearcoatRoughness: 0.22,
+        sheen: 0.85,
+        sheenRoughness: 0.42,
+        sheenColor: new THREE.Color('#efd1ab')
       }),
       bishopSlotLight: new THREE.MeshStandardMaterial({
         color: '#8c6940',
         roughness: 0.65,
         metalness: 0.02
-      }),
-      bishopSlotDark: new THREE.MeshStandardMaterial({
-        color: '#120b08',
-        roughness: 0.7,
-        metalness: 0.04
       }),
       trayFelt: new THREE.MeshStandardMaterial({
         map: trayFeltTex,
@@ -321,7 +329,6 @@ export class ChessBoardScene {
   }
 
   _buildTableAndBoard() {
-    // Cozy sunlit wooden tabletop surrounding the board
     const tableGeo = new THREE.CylinderGeometry(28, 28, 0.5, 64);
     const tableMesh = new THREE.Mesh(tableGeo, this.materials.tabletop);
     tableMesh.position.y = -0.57;
@@ -331,7 +338,6 @@ export class ChessBoardScene {
     const boardGroup = new THREE.Group();
     this.scene.add(boardGroup);
 
-    // Outer tiered mahogany frame
     const lowerBase = new THREE.Mesh(
       new THREE.BoxGeometry(9.65, 0.16, 9.65),
       this.materials.frame
@@ -350,17 +356,14 @@ export class ChessBoardScene {
     mainFrame.receiveShadow = true;
     boardGroup.add(mainFrame);
 
-    // Thin inlaid brass border strip framing the 8x8 playing field
-    const inlaySize = 8.10;
     const inlay = new THREE.Mesh(
-      new THREE.BoxGeometry(inlaySize, 0.015, inlaySize),
+      new THREE.BoxGeometry(8.10, 0.015, 8.10),
       this.materials.brassInlay
     );
     inlay.position.y = -0.008;
     inlay.receiveShadow = true;
     boardGroup.add(inlay);
 
-    // 64 individual inlaid wood squares with tiny organic UV offset per square
     this.squareMeshes = [];
     const sqGeo = new THREE.BoxGeometry(SQUARE_SIZE, 0.024, SQUARE_SIZE);
     for (let row = 0; row < 8; row++) {
@@ -379,7 +382,6 @@ export class ChessBoardScene {
       }
     }
 
-    // Crisp brass-gold A-H and 1-8 coordinate labels on all four borders
     const files = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
     const ranks = ['8', '7', '6', '5', '4', '3', '2', '1'];
 
@@ -397,26 +399,19 @@ export class ChessBoardScene {
       boardGroup.add(mesh);
     };
 
-    // White bottom edge (A-H)
     addCoordStrip(files, 0, 4.35, 0);
-    // Black top edge (A-H readable when sitting on Black side)
     addCoordStrip([...files].reverse(), 0, -4.35, Math.PI);
-    // Left edge (8..1 from top to bottom for White)
     addCoordStrip(ranks, -4.35, 0, -Math.PI / 2, -Math.PI / 2);
-    // Right edge (1..8 readable from Black side)
     addCoordStrip([...ranks].reverse(), 4.35, 0, Math.PI / 2, -Math.PI / 2);
 
-    // Carved wooden side trays for captured / off-board pieces
-    this.trayHitMeshes = [];
-    this._buildSideTray(LEFT_TRAY_X, 'w');
-    this._buildSideTray(RIGHT_TRAY_X, 'b');
+    this._buildSideTray(LEFT_TRAY_X);
+    this._buildSideTray(RIGHT_TRAY_X);
   }
 
-  _buildSideTray(centerX, colorLabel) {
+  _buildSideTray(centerX) {
     const trayGroup = new THREE.Group();
     trayGroup.position.set(centerX, -0.22, 0);
 
-    // Outer wooden tray shell
     const outerW = 2.04;
     const outerD = 8.10;
     const base = new THREE.Mesh(
@@ -427,7 +422,6 @@ export class ChessBoardScene {
     base.receiveShadow = true;
     trayGroup.add(base);
 
-    // Raised wooden rim walls around tray
     const rimH = 0.12;
     const rimT = 0.13;
     const wallLongGeo = new THREE.BoxGeometry(rimT, rimH, outerD);
@@ -457,7 +451,6 @@ export class ChessBoardScene {
     wBot.receiveShadow = true;
     trayGroup.add(wBot);
 
-    // Baize green felt liner inside tray
     const felt = new THREE.Mesh(
       new THREE.PlaneGeometry(outerW - rimT * 2, outerD - rimT * 2),
       this.materials.trayFelt
@@ -467,66 +460,136 @@ export class ChessBoardScene {
     felt.receiveShadow = true;
     trayGroup.add(felt);
 
-    // Interactive click target covering the whole tray
-    const hit = new THREE.Mesh(
-      new THREE.BoxGeometry(outerW + 0.2, 0.3, outerD + 0.2),
-      this.materials.invisibleHit
-    );
-    hit.position.y = 0.12;
-    hit.userData.trayColor = colorLabel;
-    trayGroup.add(hit);
-    this.trayHitMeshes.push(hit);
-
     this.scene.add(trayGroup);
   }
 
   _buildOverlays() {
-    // Last-move warm amber highlight tiles (from & to)
+    // Last-move warm amber highlight tiles
     const hlGeo = new THREE.PlaneGeometry(SQUARE_SIZE * 0.94, SQUARE_SIZE * 0.94);
-    const fromMat = new THREE.MeshBasicMaterial({
-      color: '#e8b64c',
-      transparent: true,
-      opacity: 0.34,
-      depthWrite: false
-    });
-    const toMat = new THREE.MeshBasicMaterial({
-      color: '#f2c14e',
-      transparent: true,
-      opacity: 0.48,
-      depthWrite: false
-    });
-
-    this.lastFromHighlight = new THREE.Mesh(hlGeo, fromMat);
+    this.lastFromHighlight = new THREE.Mesh(
+      hlGeo,
+      new THREE.MeshBasicMaterial({
+        color: '#e8b64c',
+        transparent: true,
+        opacity: 0.34,
+        depthWrite: false
+      })
+    );
     this.lastFromHighlight.rotation.x = -Math.PI / 2;
     this.lastFromHighlight.position.y = 0.008;
     this.lastFromHighlight.visible = false;
     this.scene.add(this.lastFromHighlight);
 
-    this.lastToHighlight = new THREE.Mesh(hlGeo, toMat);
+    this.lastToHighlight = new THREE.Mesh(
+      hlGeo,
+      new THREE.MeshBasicMaterial({
+        color: '#f2c14e',
+        transparent: true,
+        opacity: 0.48,
+        depthWrite: false
+      })
+    );
     this.lastToHighlight.rotation.x = -Math.PI / 2;
     this.lastToHighlight.position.y = 0.009;
     this.lastToHighlight.visible = false;
     this.scene.add(this.lastToHighlight);
 
-    // Active target square glow frame while dragging or placing a selected piece
+    // Check (Schach!) crimson radial glow under the checked King
+    const checkCanvas = document.createElement('canvas');
+    checkCanvas.width = 128;
+    checkCanvas.height = 128;
+    const cctx = checkCanvas.getContext('2d');
+    const cgrad = cctx.createRadialGradient(64, 64, 8, 64, 64, 60);
+    cgrad.addColorStop(0, 'rgba(210, 42, 34, 0.88)');
+    cgrad.addColorStop(0.58, 'rgba(210, 42, 34, 0.46)');
+    cgrad.addColorStop(1, 'rgba(210, 42, 34, 0)');
+    cctx.fillStyle = cgrad;
+    cctx.fillRect(0, 0, 128, 128);
+    const checkTex = new THREE.CanvasTexture(checkCanvas);
+
+    this.checkHighlight = new THREE.Mesh(
+      new THREE.PlaneGeometry(SQUARE_SIZE * 1.04, SQUARE_SIZE * 1.04),
+      new THREE.MeshBasicMaterial({
+        map: checkTex,
+        transparent: true,
+        depthWrite: false
+      })
+    );
+    this.checkHighlight.rotation.x = -Math.PI / 2;
+    this.checkHighlight.position.y = 0.011;
+    this.checkHighlight.visible = false;
+    this.scene.add(this.checkHighlight);
+
+    // Pool of 3D legal move markers (quiet move dots + capture rings)
+    this.legalMoveGroup = new THREE.Group();
+    this.scene.add(this.legalMoveGroup);
+
+    const dotGeo = new THREE.CircleGeometry(0.165, 28);
+    const dotRimGeo = new THREE.RingGeometry(0.165, 0.21, 28);
+    const dotMat = new THREE.MeshBasicMaterial({
+      color: '#2f7c4f',
+      transparent: true,
+      opacity: 0.82,
+      depthWrite: false
+    });
+    const dotRimMat = new THREE.MeshBasicMaterial({
+      color: '#f8f2df',
+      transparent: true,
+      opacity: 0.72,
+      depthWrite: false
+    });
+
+    this.quietMarkers = [];
+    for (let i = 0; i < 32; i++) {
+      const g = new THREE.Group();
+      const dot = new THREE.Mesh(dotGeo, dotMat);
+      dot.rotation.x = -Math.PI / 2;
+      const rim = new THREE.Mesh(dotRimGeo, dotRimMat);
+      rim.rotation.x = -Math.PI / 2;
+      rim.position.y = 0.001;
+      g.add(dot, rim);
+      g.position.y = 0.015;
+      g.visible = false;
+      this.legalMoveGroup.add(g);
+      this.quietMarkers.push(g);
+    }
+
+    const capRingGeo = new THREE.RingGeometry(0.37, 0.465, 36);
+    const capRingMat = new THREE.MeshBasicMaterial({
+      color: '#d95338',
+      transparent: true,
+      opacity: 0.88,
+      side: THREE.DoubleSide,
+      depthWrite: false
+    });
+    this.captureMarkers = [];
+    for (let i = 0; i < 16; i++) {
+      const ring = new THREE.Mesh(capRingGeo, capRingMat);
+      ring.rotation.x = -Math.PI / 2;
+      ring.position.y = 0.016;
+      ring.visible = false;
+      this.legalMoveGroup.add(ring);
+      this.captureMarkers.push(ring);
+    }
+
+    // Active hovered legal target square glow
     this.targetHighlight = new THREE.Group();
     const targetFill = new THREE.Mesh(
       new THREE.PlaneGeometry(SQUARE_SIZE * 0.96, SQUARE_SIZE * 0.96),
       new THREE.MeshBasicMaterial({
-        color: '#ffcf5c',
+        color: '#52b372',
         transparent: true,
-        opacity: 0.36,
+        opacity: 0.34,
         depthWrite: false
       })
     );
     targetFill.rotation.x = -Math.PI / 2;
     this.targetHighlight.add(targetFill);
 
-    const frameShape = new THREE.RingGeometry(0.38, 0.47, 4);
     const targetRing = new THREE.Mesh(
-      frameShape,
+      new THREE.RingGeometry(0.38, 0.47, 4),
       new THREE.MeshBasicMaterial({
-        color: '#fff1b8',
+        color: '#eaffea',
         transparent: true,
         opacity: 0.88,
         side: THREE.DoubleSide,
@@ -538,7 +601,7 @@ export class ChessBoardScene {
     targetRing.position.y = 0.003;
     this.targetHighlight.add(targetRing);
 
-    this.targetHighlight.position.y = 0.012;
+    this.targetHighlight.position.y = 0.017;
     this.targetHighlight.visible = false;
     this.scene.add(this.targetHighlight);
 
@@ -564,28 +627,53 @@ export class ChessBoardScene {
       })
     );
     this.dragShadow.rotation.x = -Math.PI / 2;
-    this.dragShadow.position.y = 0.015;
+    this.dragShadow.position.y = 0.018;
     this.dragShadow.visible = false;
     this.scene.add(this.dragShadow);
-
-    // Tray drop glow highlight when dragging/selecting over a side tray
-    this.trayGlow = new THREE.Mesh(
-      new THREE.PlaneGeometry(1.76, 7.82),
-      new THREE.MeshBasicMaterial({
-        color: '#f2c14e',
-        transparent: true,
-        opacity: 0.26,
-        depthWrite: false
-      })
-    );
-    this.trayGlow.rotation.x = -Math.PI / 2;
-    this.trayGlow.position.set(LEFT_TRAY_X, -0.125, 0);
-    this.trayGlow.visible = false;
-    this.scene.add(this.trayGlow);
   }
 
-  // Sync the 3D pieces to canonical state (with smooth parabolic animations!)
-  syncPieces(pieces, { animate = true, lastMove = null } = {}) {
+  setLegalTargets(targets = []) {
+    this.legalTargets = targets;
+    let qIdx = 0;
+    let cIdx = 0;
+
+    for (const m of this.quietMarkers) m.visible = false;
+    for (const m of this.captureMarkers) m.visible = false;
+
+    for (const t of targets) {
+      const pos = boardToWorld(t.col, t.row);
+      if (t.isCapture) {
+        if (cIdx < this.captureMarkers.length) {
+          const ring = this.captureMarkers[cIdx++];
+          ring.position.set(pos.x, 0.016, pos.z);
+          ring.visible = true;
+        }
+      } else if (qIdx < this.quietMarkers.length) {
+        const dot = this.quietMarkers[qIdx++];
+        dot.position.set(pos.x, 0.015, pos.z);
+        dot.visible = true;
+      }
+    }
+
+    this.requestRender(false);
+  }
+
+  setCheckSquare(coords) {
+    if (coords && coords.col >= 0 && coords.row >= 0) {
+      const pos = boardToWorld(coords.col, coords.row);
+      this.checkHighlight.position.set(pos.x, 0.011, pos.z);
+      this.checkHighlight.visible = true;
+    } else {
+      this.checkHighlight.visible = false;
+    }
+    this.requestRender(false);
+  }
+
+  _isLegalTargetSquare(col, row) {
+    return this.legalTargets.some((t) => t.col === col && t.row === row);
+  }
+
+  syncPieces(pieces, { animate = true, lastMove = null, checkedKingSquare = null } = {}) {
     const now = performance.now();
 
     for (const p of pieces) {
@@ -596,13 +684,10 @@ export class ChessBoardScene {
       let group = this.pieceGroups.get(p.id);
       const prevState = this.pieceStateMap.get(p.id);
 
-      // Rebuild mesh if first time or promoted to a different piece type
       if (!group || group.userData.type !== p.type) {
         const oldPos = group ? group.position.clone() : targetPos.clone();
         const oldScale = group ? group.scale.x : targetScale;
-        if (group) {
-          this.scene.remove(group);
-        }
+        if (group) this.scene.remove(group);
         group = createPieceMesh({
           id: p.id,
           color: p.color,
@@ -616,11 +701,8 @@ export class ChessBoardScene {
       }
 
       this.pieceStateMap.set(p.id, { ...p });
-
-      // Clear stale remote drag for this piece once canonical state settles
       this.remoteDrags.delete(p.id);
 
-      // Don't interrupt the piece the local user is actively dragging right now
       if (this.draggingPieceId === p.id) continue;
 
       const moved =
@@ -651,31 +733,26 @@ export class ChessBoardScene {
     }
 
     // Update last move highlight squares
-    if (lastMove && lastMove.action === 'move' && lastMove.to?.zone === 'board') {
-      const toPos = boardToWorld(lastMove.to.col, lastMove.to.row);
+    if (lastMove && lastMove.action === 'move' && lastMove.from && lastMove.to) {
+      const fromCol = lastMove.from.charCodeAt(0) - 97;
+      const fromRow = parseInt(lastMove.from[1], 10) - 1;
+      const toCol = lastMove.to.charCodeAt(0) - 97;
+      const toRow = parseInt(lastMove.to[1], 10) - 1;
+      const fromPos = boardToWorld(fromCol, fromRow);
+      const toPos = boardToWorld(toCol, toRow);
+      this.lastFromHighlight.position.set(fromPos.x, 0.008, fromPos.z);
+      this.lastFromHighlight.visible = true;
       this.lastToHighlight.position.set(toPos.x, 0.009, toPos.z);
       this.lastToHighlight.visible = true;
-
-      if (lastMove.from?.zone === 'board') {
-        const fromPos = boardToWorld(lastMove.from.col, lastMove.from.row);
-        this.lastFromHighlight.position.set(fromPos.x, 0.008, fromPos.z);
-        this.lastFromHighlight.visible = true;
-      } else {
-        this.lastFromHighlight.visible = false;
-      }
-    } else if (lastMove && lastMove.action === 'reset') {
-      this.lastFromHighlight.visible = false;
-      this.lastToHighlight.visible = false;
-      this.clearSelection();
     } else {
       this.lastFromHighlight.visible = false;
       this.lastToHighlight.visible = false;
     }
 
+    this.setCheckSquare(checkedKingSquare);
     this.requestRender(true);
   }
 
-  // Receive live drag preview from the other player
   applyRemoteDrag(dragData) {
     if (!dragData || !dragData.pieceId) return;
     if (this.draggingPieceId === dragData.pieceId) return;
@@ -719,11 +796,6 @@ export class ChessBoardScene {
     this.requestRender(false);
   }
 
-  toggleFlip() {
-    this.setFlipped(!this.flipped);
-    return this.flipped;
-  }
-
   setTopDown(topDown) {
     this.isTopDown = Boolean(topDown);
     this.targetPitch = this.isTopDown ? 0.18 : 0.78;
@@ -736,13 +808,6 @@ export class ChessBoardScene {
     return this.isTopDown;
   }
 
-  resetCameraAngle() {
-    this.targetYaw = this.flipped ? Math.PI : 0;
-    this.targetPitch = this.isTopDown ? 0.18 : 0.78;
-    this._updateResponsiveDistance();
-    this.requestRender(false);
-  }
-
   clearSelection() {
     if (this.selectedPieceId) {
       const oldId = this.selectedPieceId;
@@ -750,8 +815,8 @@ export class ChessBoardScene {
       this._settlePieceIfIdle(oldId);
       this.callbacks.onSelectionChange?.(null);
     }
+    this.setLegalTargets([]);
     this.targetHighlight.visible = false;
-    this.trayGlow.visible = false;
     this.dragShadow.visible = false;
     this.requestRender(true);
   }
@@ -779,7 +844,6 @@ export class ChessBoardScene {
     const height = this.container.clientHeight || window.innerHeight;
     const aspect = width / Math.max(1, height);
 
-    // Ensure full board, all A–H / 1–8 borders, and both side trays fit cleanly between top bar and dock
     const baseDist = this.isTopDown ? 16.8 : 15.6;
     const aspectFactor = aspect < 1.35 ? 1.35 / Math.max(0.65, aspect) : 1.0;
     this.targetDist = Math.min(26.0, Math.max(13.0, baseDist * aspectFactor));
@@ -808,68 +872,48 @@ export class ChessBoardScene {
     return null;
   }
 
-  _pickBoardOrTray(useDragPlane = false) {
+  _pickBoard(useDragPlane = false) {
     this.raycaster.setFromCamera(this.pointer, this.camera);
     const hitPoint = new THREE.Vector3();
     const plane = useDragPlane ? this.dragPlane : this.boardPlane;
     const ok = this.raycaster.ray.intersectPlane(plane, hitPoint);
     if (!ok) return null;
 
-    // Check if inside the 8x8 board bounds (with tiny forgiving margin)
-    const colFloat = hitPoint.x / SQUARE_SIZE + 4.0;
-    const rowFloat = 4.0 - hitPoint.z / SQUARE_SIZE;
-    const col = Math.floor(colFloat);
-    const row = Math.floor(rowFloat);
+    const col = Math.floor(hitPoint.x / SQUARE_SIZE + 4.0);
+    const row = Math.floor(4.0 - hitPoint.z / SQUARE_SIZE);
 
     if (col >= 0 && col <= 7 && row >= 0 && row <= 7) {
       return { zone: 'board', col, row, point: hitPoint };
     }
-
-    // Check if over left or right side tray (generous drop area beside board)
-    if (Math.abs(hitPoint.x) >= 4.45 && Math.abs(hitPoint.x) <= 7.8 && Math.abs(hitPoint.z) <= 4.7) {
-      return {
-        zone: 'tray',
-        side: hitPoint.x < 0 ? 'w' : 'b',
-        point: hitPoint
-      };
-    }
-
     return { zone: 'outside', point: hitPoint };
   }
 
-  _updateTargetVisuals(pick, activePieceId) {
-    const prevTargetVis = this.targetHighlight.visible;
-    const prevTargetX = this.targetHighlight.position.x;
-    const prevTargetZ = this.targetHighlight.position.z;
-    const prevTrayVis = this.trayGlow.visible;
+  _updateTargetVisuals(pick) {
+    const prevVis = this.targetHighlight.visible;
+    const prevX = this.targetHighlight.position.x;
+    const prevZ = this.targetHighlight.position.z;
 
-    if (!pick || !activePieceId) {
-      this.targetHighlight.visible = false;
-      this.trayGlow.visible = false;
-    } else if (pick.zone === 'board') {
+    if (pick && pick.zone === 'board' && this._isLegalTargetSquare(pick.col, pick.row)) {
       const pos = boardToWorld(pick.col, pick.row);
-      this.targetHighlight.position.set(pos.x, 0.014, pos.z);
+      this.targetHighlight.position.set(pos.x, 0.017, pos.z);
       this.targetHighlight.visible = true;
-      this.trayGlow.visible = false;
-    } else if (pick.zone === 'tray') {
-      const st = this.pieceStateMap.get(activePieceId);
-      const trayX = st?.color === 'w' ? LEFT_TRAY_X : RIGHT_TRAY_X;
-      this.trayGlow.position.set(trayX, -0.125, 0);
-      this.trayGlow.visible = true;
-      this.targetHighlight.visible = false;
     } else {
       this.targetHighlight.visible = false;
-      this.trayGlow.visible = false;
     }
 
     if (
-      prevTargetVis !== this.targetHighlight.visible ||
-      prevTargetX !== this.targetHighlight.position.x ||
-      prevTargetZ !== this.targetHighlight.position.z ||
-      prevTrayVis !== this.trayGlow.visible
+      prevVis !== this.targetHighlight.visible ||
+      prevX !== this.targetHighlight.position.x ||
+      prevZ !== this.targetHighlight.position.z
     ) {
       this.requestRender(false);
     }
+  }
+
+  _canPickUp(pieceId) {
+    const st = this.pieceStateMap.get(pieceId);
+    if (!st || st.zone !== 'board') return false;
+    return this.callbacks.canSelectPiece ? Boolean(this.callbacks.canSelectPiece(pieceId)) : true;
   }
 
   _bindEvents() {
@@ -881,7 +925,7 @@ export class ChessBoardScene {
     this._onPointerDown = (e) => {
       this._updatePointerNDC(e);
 
-      // Right-click starts gentle camera orbit (or cancels selection on tap)
+      // Right-click gently orbits the camera (or cancels selection on tap)
       if (e.button === 2) {
         this.isOrbiting = true;
         this.orbitLastPos = { x: e.clientX, y: e.clientY };
@@ -898,70 +942,75 @@ export class ChessBoardScene {
       const hitPieceId = this._pickPiece();
 
       if (this.selectedPieceId) {
-        // User already clicked a piece earlier -> this click places or switches selection!
+        // Clicking the already-selected piece allows dragging or deselecting
         if (hitPieceId === this.selectedPieceId) {
-          // Clicking same piece again: allow starting a drag, or deselect on clean click
           this.pendingPieceId = hitPieceId;
           this.wasAlreadySelected = true;
           dom.setPointerCapture(e.pointerId);
           return;
         }
 
-        if (hitPieceId) {
-          const selState = this.pieceStateMap.get(this.selectedPieceId);
-          const hitState = this.pieceStateMap.get(hitPieceId);
+        const selState = this.pieceStateMap.get(this.selectedPieceId);
 
-          // If clicking an opponent piece on the board -> capture it!
-          if (hitState && hitState.zone === 'board' && selState && hitState.color !== selState.color) {
-            const pieceToMove = this.selectedPieceId;
+        // If user clicked a capturable piece on a legal target square -> execute legal capture!
+        if (hitPieceId) {
+          const hitState = this.pieceStateMap.get(hitPieceId);
+          if (hitState && hitState.zone === 'board' && this._isLegalTargetSquare(hitState.col, hitState.row)) {
+            const fromSq = squareName(selState.col, selState.row);
+            const toSq = squareName(hitState.col, hitState.row);
             this.selectedPieceId = null;
-            this.callbacks.onSelectionChange?.(null);
+            this.setLegalTargets([]);
             this.targetHighlight.visible = false;
-            this.trayGlow.visible = false;
-            this.callbacks.onMoveToBoard?.(pieceToMove, hitState.col, hitState.row);
+            this.callbacks.onSelectionChange?.(null);
+            this.callbacks.onAttemptMove?.(fromSq, toSq);
             return;
           }
 
-          // Otherwise switch selection smoothly to the newly clicked piece!
-          const prev = this.selectedPieceId;
+          // If user clicked another movable piece of their own -> smoothly switch selection!
+          if (this._canPickUp(hitPieceId)) {
+            const prev = this.selectedPieceId;
+            this.selectedPieceId = null;
+            this._settlePieceIfIdle(prev);
+            this.pendingPieceId = hitPieceId;
+            this.wasAlreadySelected = false;
+            dom.setPointerCapture(e.pointerId);
+            return;
+          }
+        }
+
+        // Check if user clicked a legal empty square (including en passant or castling!)
+        const pick = this._pickBoard(false);
+        if (pick?.zone === 'board' && selState && this._isLegalTargetSquare(pick.col, pick.row)) {
+          const fromSq = squareName(selState.col, selState.row);
+          const toSq = squareName(pick.col, pick.row);
           this.selectedPieceId = null;
-          this._settlePieceIfIdle(prev);
-          this.pendingPieceId = hitPieceId;
-          this.wasAlreadySelected = false;
-          dom.setPointerCapture(e.pointerId);
+          this.setLegalTargets([]);
+          this.targetHighlight.visible = false;
+          this.callbacks.onSelectionChange?.(null);
+          this.callbacks.onAttemptMove?.(fromSq, toSq);
           return;
         }
 
-        // Clicked empty board square or tray while holding a selected piece!
-        const pick = this._pickBoardOrTray(false);
-        const pieceToMove = this.selectedPieceId;
-        this.selectedPieceId = null;
-        this.callbacks.onSelectionChange?.(null);
-        this.targetHighlight.visible = false;
-        this.trayGlow.visible = false;
-
-        if (pick?.zone === 'board') {
-          this.callbacks.onMoveToBoard?.(pieceToMove, pick.col, pick.row);
-        } else if (pick?.zone === 'tray') {
-          this.callbacks.onMoveToTray?.(pieceToMove);
-        } else {
-          this._settlePieceIfIdle(pieceToMove);
-        }
+        // Clicked anywhere non-legal -> gently put piece back down
+        this.clearSelection();
         return;
       }
 
-      // No piece currently click-selected
+      // No piece currently selected
       if (hitPieceId) {
-        this.pendingPieceId = hitPieceId;
-        this.wasAlreadySelected = false;
-        dom.setPointerCapture(e.pointerId);
+        if (this._canPickUp(hitPieceId)) {
+          this.pendingPieceId = hitPieceId;
+          this.wasAlreadySelected = false;
+          dom.setPointerCapture(e.pointerId);
+        } else {
+          this.callbacks.onBlockedPieceClick?.(hitPieceId);
+        }
       }
     };
 
     this._onPointerMove = (e) => {
       this._updatePointerNDC(e);
 
-      // Gentle right-click orbit
       if (this.isOrbiting) {
         const dx = e.clientX - this.orbitLastPos.x;
         const dy = e.clientY - this.orbitLastPos.y;
@@ -973,7 +1022,6 @@ export class ChessBoardScene {
         return;
       }
 
-      // Check if pending click turns into smooth drag
       if (this.pendingPieceId && !this.draggingPieceId && e.pointerId === this.activePointerId) {
         const dist = Math.hypot(
           e.clientX - this.pointerDownPos.x,
@@ -990,22 +1038,20 @@ export class ChessBoardScene {
         }
       }
 
-      // Actively dragging a piece in 3D!
       if (this.draggingPieceId && e.pointerId === this.activePointerId) {
-        const pick = this._pickBoardOrTray(true);
+        const pick = this._pickBoard(true);
         const group = this.pieceGroups.get(this.draggingPieceId);
         if (pick && group) {
-          const clampedX = Math.max(-7.3, Math.min(7.3, pick.point.x));
-          const clampedZ = Math.max(-4.8, Math.min(4.8, pick.point.z));
+          const clampedX = Math.max(-5.2, Math.min(5.2, pick.point.x));
+          const clampedZ = Math.max(-5.0, Math.min(5.0, pick.point.z));
           group.position.set(clampedX, LIFT_DRAG_Y, clampedZ);
           group.scale.setScalar(1.03);
 
-          this.dragShadow.position.set(clampedX, 0.016, clampedZ);
+          this.dragShadow.position.set(clampedX, 0.018, clampedZ);
           this.dragShadow.visible = true;
-          this._updateTargetVisuals(pick, this.draggingPieceId);
+          this._updateTargetVisuals(pick);
           this.requestRender(true);
 
-          // Broadcast live floating drag position to the other PC (throttled)
           const now = performance.now();
           if (now - this.lastDragEmit > 85) {
             this.lastDragEmit = now;
@@ -1020,19 +1066,20 @@ export class ChessBoardScene {
         return;
       }
 
-      // Hover state when not dragging
       if (this.selectedPieceId) {
-        const pick = this._pickBoardOrTray(false);
-        this._updateTargetVisuals(pick, this.selectedPieceId);
-        dom.style.cursor = pick && (pick.zone === 'board' || pick.zone === 'tray') ? 'pointer' : 'default';
+        const pick = this._pickBoard(false);
+        this._updateTargetVisuals(pick);
+        const isLegal = pick?.zone === 'board' && this._isLegalTargetSquare(pick.col, pick.row);
+        dom.style.cursor = isLegal ? 'pointer' : 'default';
       } else {
         const hitId = this._pickPiece();
-        if (hitId !== this.hoveredPieceId) {
-          this.hoveredPieceId = hitId;
-          this.callbacks.onHoverPiece?.(hitId);
+        const selectableHit = hitId && this._canPickUp(hitId) ? hitId : null;
+        if (selectableHit !== this.hoveredPieceId) {
+          this.hoveredPieceId = selectableHit;
+          this.callbacks.onHoverPiece?.(selectableHit);
           this.requestRender(false);
         }
-        dom.style.cursor = hitId ? 'grab' : 'default';
+        dom.style.cursor = selectableHit ? 'grab' : 'default';
       }
     };
 
@@ -1050,7 +1097,6 @@ export class ChessBoardScene {
       this.activePointerId = null;
       try { dom.releasePointerCapture(e.pointerId); } catch {}
 
-      // Finish drag
       if (this.draggingPieceId) {
         const pieceId = this.draggingPieceId;
         this.draggingPieceId = null;
@@ -1058,35 +1104,27 @@ export class ChessBoardScene {
         dom.style.cursor = 'grab';
         this.dragShadow.visible = false;
         this.targetHighlight.visible = false;
-        this.trayGlow.visible = false;
 
         this.callbacks.onDragMove?.({ pieceId, active: false });
         this.callbacks.onSelectionChange?.(null);
 
         this._updatePointerNDC(e);
-        const pick = this._pickBoardOrTray(true);
+        const pick = this._pickBoard(true);
         const st = this.pieceStateMap.get(pieceId);
 
-        if (pick?.zone === 'board') {
-          if (st && st.zone === 'board' && st.col === pick.col && st.row === pick.row) {
-            this._settlePieceIfIdle(pieceId);
-          } else {
-            this.callbacks.onMoveToBoard?.(pieceId, pick.col, pick.row);
-          }
-        } else if (pick?.zone === 'tray' || pick?.zone === 'outside') {
-          if (st && st.zone === 'board' && pick.zone === 'tray') {
-            this.callbacks.onMoveToTray?.(pieceId);
-          } else {
-            this._settlePieceIfIdle(pieceId);
-          }
+        if (pick?.zone === 'board' && st && this._isLegalTargetSquare(pick.col, pick.row)) {
+          this.setLegalTargets([]);
+          const fromSq = squareName(st.col, st.row);
+          const toSq = squareName(pick.col, pick.row);
+          this.callbacks.onAttemptMove?.(fromSq, toSq);
         } else {
+          this.setLegalTargets([]);
           this._settlePieceIfIdle(pieceId);
         }
         this.requestRender(true);
         return;
       }
 
-      // Finish clean click on a piece (toggle click-selection!)
       if (this.pendingPieceId) {
         const clickedId = this.pendingPieceId;
         this.pendingPieceId = null;
@@ -1105,7 +1143,7 @@ export class ChessBoardScene {
 
     this._onWheel = (e) => {
       e.preventDefault();
-      this.targetDist = Math.max(9.5, Math.min(23.5, this.targetDist + e.deltaY * 0.008));
+      this.targetDist = Math.max(10.5, Math.min(24.5, this.targetDist + e.deltaY * 0.008));
       this.requestRender(false);
     };
 
@@ -1152,7 +1190,6 @@ export class ChessBoardScene {
     let keepAnimating = false;
     let movedPieces = false;
 
-    // Smooth camera orbit interpolation (snaps cleanly when settled)
     const camLerp = 1 - Math.exp(-dt * 9.5);
     const dyaw = this.targetYaw - this.camYaw;
     const dpitch = this.targetPitch - this.camPitch;
@@ -1178,7 +1215,6 @@ export class ChessBoardScene {
     );
     this.camera.lookAt(this.cameraTarget);
 
-    // Update parabolic piece movement animations
     for (const [pieceId, anim] of this.animations.entries()) {
       const group = this.pieceGroups.get(pieceId);
       if (!group) {
@@ -1207,13 +1243,12 @@ export class ChessBoardScene {
       }
     }
 
-    // Smoothly lift click-selected piece to floating height and settle cleanly
     if (this.selectedPieceId && !this.draggingPieceId) {
       const group = this.pieceGroups.get(this.selectedPieceId);
       const st = this.pieceStateMap.get(this.selectedPieceId);
       if (group && st) {
-        const restPos = st.zone === 'board' ? boardToWorld(st.col, st.row) : trayToWorld(st.color, st.traySlot);
-        const liftY = Math.max(BOARD_TOP_Y, restPos.y) + LIFT_SELECT_Y;
+        const restPos = boardToWorld(st.col, st.row);
+        const liftY = restPos.y + LIFT_SELECT_Y;
         const diffY = liftY - group.position.y;
         const diffS = 1.03 - group.scale.x;
         if (Math.abs(diffY) > 0.003 || Math.abs(diffS) > 0.002) {
@@ -1228,7 +1263,6 @@ export class ChessBoardScene {
       }
     }
 
-    // Apply live remote drag hovering (when Opa or Elias holds a piece on the other PC!)
     for (const [pieceId, drag] of this.remoteDrags.entries()) {
       if (now - drag.updatedAt > 2000) {
         this.remoteDrags.delete(pieceId);
@@ -1249,7 +1283,6 @@ export class ChessBoardScene {
       }
     }
 
-    // Subtle golden selection/hover halo & micro hover lift
     for (const [pieceId, group] of this.pieceGroups.entries()) {
       const halo = group.userData.halo;
       const isSelected = pieceId === this.selectedPieceId || pieceId === this.draggingPieceId;
@@ -1264,7 +1297,6 @@ export class ChessBoardScene {
         }
       }
 
-      // Tiny tactile hover lift when resting
       if (
         !isSelected &&
         !isRemoteDrag &&
