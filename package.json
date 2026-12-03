@@ -1,0 +1,18 @@
+{
+  "name": "elias-und-opas-schach",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --port 5173 --host",
+    "build": "vite build",
+    "preview": "vite preview --port 4173 --host"
+  },
+  "dependencies": {
+    "mqtt": "^5.10.1",
+    "three": "^0.170.0"
+  },
+  "devDependencies": {
+    "vite": "^6.0.0"
+  }
+}
