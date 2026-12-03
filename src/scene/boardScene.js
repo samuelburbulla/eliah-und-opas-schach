@@ -60,8 +60,8 @@ export class ChessBoardScene {
     this.cameraTarget = new THREE.Vector3(0, -0.18, 0);
     this.camYaw = 0;
     this.targetYaw = 0;
-    this.camPitch = 0.78;
-    this.targetPitch = 0.78;
+    this.camPitch = 0.68;
+    this.targetPitch = 0.68;
     this.camDist = 15.6;
     this.targetDist = 15.6;
     this.isTopDown = false;
@@ -798,7 +798,7 @@ export class ChessBoardScene {
 
   setTopDown(topDown) {
     this.isTopDown = Boolean(topDown);
-    this.targetPitch = this.isTopDown ? 0.18 : 0.78;
+    this.targetPitch = this.isTopDown ? 0.18 : 0.68;
     this._updateResponsiveDistance();
     this.requestRender(false);
   }
@@ -844,7 +844,7 @@ export class ChessBoardScene {
     const height = this.container.clientHeight || window.innerHeight;
     const aspect = width / Math.max(1, height);
 
-    const baseDist = this.isTopDown ? 16.8 : 15.6;
+    const baseDist = this.isTopDown ? 16.8 : 15.8;
     const aspectFactor = aspect < 1.35 ? 1.35 / Math.max(0.65, aspect) : 1.0;
     this.targetDist = Math.min(26.0, Math.max(13.0, baseDist * aspectFactor));
     this.requestRender(false);
@@ -856,20 +856,29 @@ export class ChessBoardScene {
     this.pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
   }
 
-  _pickPiece() {
+  _pickPiece({ preferMovable = true } = {}) {
     this.raycaster.setFromCamera(this.pointer, this.camera);
     const targets = Array.from(this.pieceGroups.values());
     const hits = this.raycaster.intersectObjects(targets, true);
+    let firstHit = null;
     for (const h of hits) {
       let obj = h.object;
       while (obj && !obj.userData.pieceId) {
         obj = obj.parent;
       }
       if (obj && obj.userData.pieceId) {
-        return obj.userData.pieceId;
+        const pid = obj.userData.pieceId;
+        if (!firstHit) firstHit = pid;
+        // If no piece is selected yet, prefer a movable piece when a tall blocked piece slightly overlaps it
+        if (preferMovable && !this.selectedPieceId && this._canPickUp(pid)) {
+          return pid;
+        }
+        if (!preferMovable || this.selectedPieceId) {
+          return pid;
+        }
       }
     }
-    return null;
+    return firstHit;
   }
 
   _pickBoard(useDragPlane = false) {
@@ -1039,7 +1048,7 @@ export class ChessBoardScene {
       }
 
       if (this.draggingPieceId && e.pointerId === this.activePointerId) {
-        const pick = this._pickBoard(true);
+        const pick = this._pickBoard(false);
         const group = this.pieceGroups.get(this.draggingPieceId);
         if (pick && group) {
           const clampedX = Math.max(-5.2, Math.min(5.2, pick.point.x));
@@ -1105,20 +1114,23 @@ export class ChessBoardScene {
         this.dragShadow.visible = false;
         this.targetHighlight.visible = false;
 
+        // Evaluate drop target BEFORE clearing legalTargets via onSelectionChange(null)!
+        this._updatePointerNDC(e);
+        const pick = this._pickBoard(false);
+        const st = this.pieceStateMap.get(pieceId);
+        const isLegalDrop = Boolean(
+          pick?.zone === 'board' && st && this._isLegalTargetSquare(pick.col, pick.row)
+        );
+
         this.callbacks.onDragMove?.({ pieceId, active: false });
+        this.setLegalTargets([]);
         this.callbacks.onSelectionChange?.(null);
 
-        this._updatePointerNDC(e);
-        const pick = this._pickBoard(true);
-        const st = this.pieceStateMap.get(pieceId);
-
-        if (pick?.zone === 'board' && st && this._isLegalTargetSquare(pick.col, pick.row)) {
-          this.setLegalTargets([]);
+        if (isLegalDrop) {
           const fromSq = squareName(st.col, st.row);
           const toSq = squareName(pick.col, pick.row);
           this.callbacks.onAttemptMove?.(fromSq, toSq);
         } else {
-          this.setLegalTargets([]);
           this._settlePieceIfIdle(pieceId);
         }
         this.requestRender(true);

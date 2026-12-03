@@ -434,10 +434,10 @@ export function createPieceMesh({ id, color, type, materials }) {
 
   root.add(visual);
 
-  // Generous invisible hit cylinder so clicking & dragging is effortless
-  const hitHeight = PIECE_HEIGHTS[type] || 1.1;
+  // Tapered invisible hit cylinder matching Staunton silhouette so tall pieces never block pawns behind them
+  const hitHeight = PIECE_HEIGHTS[type] || 1.0;
   const hitMesh = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.42, 0.42, hitHeight, 12),
+    new THREE.CylinderGeometry(0.24, 0.36, hitHeight, 12),
     materials.invisibleHit
   );
   hitMesh.position.y = hitHeight * 0.5;
